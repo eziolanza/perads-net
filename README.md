@@ -4,13 +4,16 @@ End-to-end PE-RADS classification pipeline for one contrast-enhanced chest
 CT NIfTI, **raw and uncropped**. It segments the pulmonary arterial tree,
 heart chambers and lung lobes with TotalSegmentator; crops and runs an
 artery-prior-conditioned nnU-Net ensemble for embolus segmentation;
-classifies PE-RADS with a named-artery branch-tree method (main pulmonary
+classifies PE-RADS with a named-artery anatomical-level method (main pulmonary
 trunk / right or left PA / lobar / segmental / subsegmental, per lung
 lobe); computes the RV/LV ratio with a four-chamber method; and writes one
 CSV row per case.
 
-This is the reference implementation for the method described in the
-accompanying publication.
+**Versions.** The version used in the accompanying publication is
+[`v0.3.0`](https://github.com/eziolanza/perads-net/tree/v0.3.0). The current
+version is `v0.4.0`, which changes how arterial levels are assigned; see
+[CHANGELOG.md](CHANGELOG.md). To reproduce the publication, run
+`git checkout v0.3.0`.
 
 ## Method summary
 
@@ -27,21 +30,21 @@ accompanying publication.
 4. **Align** the small embolus prediction back into the full-resolution
    arteries grid (pure-translation offset recovered from the NIfTI
    affines).
-5. **Named-artery classification**: a skan branch-tree over the
-   pulmonary arteries, named-structure assignment per branch, a 70 mm³
-   minimum embolus volume, and overlap-hierarchy grading (the most
-   proximal PE-RADS class holding ≥1% of the embolus volume). The raw
-   nnU-Net prediction is used directly for volume and grading; anatomic
-   siting still only counts voxels that overlap the named-structure
-   labelmap, which is itself nonzero only inside the artery tree. This
-   step, and everything before it, needs no TotalSegmentator license.
+5. **Named-artery classification** (`artery_levels.py`, new in v0.4.0): a
+   centreline tree over all arterial components, then anatomical rules: main
+   arteries end at the first upper-lobe branch (PE-RADS v2026), interlobar and
+   lobar arteries, segmental arteries up to their first true division,
+   subsegmental beyond. Grading is unchanged from v0.3.0: 70 mm³ minimum
+   embolus volume, 150 mm³ floor for grade 4, most proximal class holding ≥1%
+   of the embolus volume. No TotalSegmentator license is needed up to here.
 6. **RV/LV ratio** (optional, skipped with `--skip-rvlv`), four-chamber
    method, on the full-resolution CT and heart-chamber masks.
 7. Per case: `result.json`, `structure_labelmap.nii.gz`, and one row
    appended to a CSV (`case_id, perads_grade, anatomic_level,
    most_proximal_structures, embolic_voxels, bcv_mm3,
    classification_reason, rv_lv_ratio, rv_diameter_mm, lv_diameter_mm,
-   num_branches, duration_sec`). With `--skip-rvlv`, the three `rv_lv_*`
+   num_branches, duration_sec,
+   pipeline_version`). With `--skip-rvlv`, the three `rv_lv_*`
    fields are empty.
 
 ## Installation
@@ -56,7 +59,7 @@ An NVIDIA GPU with CUDA is required, together with `TotalSegmentator` and
 `nnUNetv2_predict_from_modelfolder` available on the system.
 
 Download the trained model bundle from this repository's GitHub Releases
-page:
+page (v0.4.0 uses the same model as v0.3.0):
 
 ```bash
 wget https://github.com/eziolanza/perads-net/releases/download/v0.3.0/PERADS.net-model-v0.3.0.tar.zst

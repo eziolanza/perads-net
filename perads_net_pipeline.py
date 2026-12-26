@@ -6,7 +6,7 @@ ratio out, in one process, one CSV row.
 
 Steps: TotalSegmentator (lung_vessels, heartchambers_highres, total -rs
 5-lobes) on the raw CT -> crop once for nnU-Net -> nnU-Net 5-fold embolus
-segmentation (70mm3 minimum volume) -> named-artery branch-tree
+segmentation (70mm3 minimum volume) -> anatomical artery-level
 PE-RADS classification (main pulmonary trunk / right or left PA / lobar /
 segmental / subsegmental, per lung lobe) -> four-chamber RV/LV ratio ->
 result.json + structure_labelmap.nii.gz + one CSV row.
@@ -34,20 +34,18 @@ import subprocess
 import time
 from pathlib import Path
 
-import networkx as nx
 import nibabel as nib
 import numpy as np
-from scipy.ndimage import binary_closing, binary_dilation, distance_transform_edt, label
-from scipy.spatial import cKDTree
-from skimage.morphology import skeletonize_3d
-from skan.csr import Skeleton, summarize
+from scipy.ndimage import binary_dilation
 
+from artery_levels import label_volume
 from rvlv_v3_four_chamber import calculate as calculate_rvlv
 
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
 
+PIPELINE_VERSION = "0.4.0"
 DEFAULT_MODEL = Path(os.environ.get(
     "PERADS_NET_MODEL",
     "models/Dataset547_PEArteryPriorCrop/nnUNetTrainer__nnUNetPlans__3d_fullres",
@@ -69,8 +67,6 @@ OVERLAP = 0.01
 # below it, that component is stripped out and the case is reclassified on
 # whatever embolus remains (Youden J 0.654->0.660 on the validation cohort).
 MIN_CLASS4_VOLUME_MM3 = 150.0
-MIN_BRANCH_LENGTH_MM = 3.0
-LOBE_DILATION_ITERATIONS = 3
 PE_CLASS_NAMES = {4: "main_right_left", 3: "lobar", 2: "segmental", 1: "subsegmental"}
 # 2026-09-15: cases where total predicted embolus volume clears
 # MIN_EMBOLUS_VOLUME_MM3 but none of that volume overlaps any named
@@ -127,14 +123,6 @@ def load_binary_mask(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return data, img.affine, np.array(img.header.get_zooms()[:3])
 
 
-def largest_connected_component(mask: np.ndarray) -> np.ndarray:
-    components, count = label(mask)
-    if not count:
-        raise ValueError("Empty mask")
-    sizes = np.bincount(components.ravel()); sizes[0] = 0
-    return components == sizes.argmax()
-
-
 def align_embolus_to_arteries(embolus_path: Path, arteries_shape: tuple,
                               arteries_affine: np.ndarray) -> np.ndarray:
     """Place the (small-crop) embolus prediction into the full-res arteries grid.
@@ -184,347 +172,24 @@ def crop_slices(mask_paths: list[Path], shape: tuple[int, int, int]) -> tuple[sl
 
 
 # --------------------------------------------------------------------------
-# Branch-tree construction (skan) -- unchanged from PERADS.net C, this
-# session's proven, debugged version.
+# Named-artery labelmap (anatomical levels, artery_levels.py) and grade
 # --------------------------------------------------------------------------
 
-def build_branch_tree(arteries: np.ndarray, spacing: np.ndarray,
-                      min_branch_length_mm: float = MIN_BRANCH_LENGTH_MM) -> nx.Graph:
-    """skan-derived branch-level graph: one edge per vessel segment.
-
-    Edge attrs: length_mm, radius_mean/min/max_mm, num_points, path_voxels
-    (Nx3 int array, voxel-index space), node_src/node_dst (skan's original
-    endpoint order, since G is undirected and orientation is only decided
-    later once a root is picked).
-    """
-    bridged = binary_closing(arteries, iterations=2)
-    components, count = label(bridged)
-    if not count:
-        raise ValueError("Empty arteries after closing")
-    sizes = np.bincount(components.ravel()); sizes[0] = 0
-    bridged = components == sizes.argmax()
-
-    skeleton = skeletonize_3d(bridged) > 0
-    if not skeleton.any():
-        raise ValueError("Empty skeleton")
-
-    dist = distance_transform_edt(bridged, sampling=spacing)
-    skel_obj = Skeleton(skeleton, spacing=spacing)
-    branch_data = summarize(skel_obj, separator='-')
-
-    G = nx.Graph()
-    for i, row in branch_data.iterrows():
-        path_voxels = skel_obj.path_coordinates(i)
-        radii = dist[tuple(path_voxels.T)]
-        src, dst = int(row['node-id-src']), int(row['node-id-dst'])
-        if src == dst:
-            continue
-        G.add_edge(src, dst,
-                   length_mm=float(row['branch-distance']),
-                   radius_mean_mm=float(radii.mean()),
-                   radius_min_mm=float(radii.min()),
-                   radius_max_mm=float(radii.max()),
-                   num_points=len(path_voxels),
-                   path_voxels=path_voxels,
-                   node_src=src, node_dst=dst)
-
-    # Prune spurious short leaf branches near high-connectivity trunk
-    # regions -- otherwise the root/first-bifurcation search latches onto
-    # skeleton noise. Iterative: removing a leaf can expose a new short leaf.
-    changed = True
-    while changed:
-        changed = False
-        for node in list(G.nodes()):
-            if G.degree(node) == 1:
-                (neighbor,) = G.neighbors(node)
-                if G.edges[node, neighbor]['length_mm'] < min_branch_length_mm and G.number_of_edges() > 1:
-                    G.remove_node(node)
-                    changed = True
-
-    if G.number_of_edges() == 0:
-        raise ValueError("Branch tree is empty after pruning")
-    return G
-
-
-def find_root_node(G: nx.Graph):
-    """Root = degree-1 (endpoint) node whose incident edge has the highest
-    radius_mean_mm over the whole tree (the pulmonic-valve end of the main
-    PA trunk)."""
-    endpoints = [n for n in G.nodes() if G.degree(n) == 1]
-    if not endpoints:
-        raise ValueError("No endpoint nodes found; branch tree has no leaves")
-
-    def edge_radius(n):
-        (neighbor,) = G.neighbors(n)
-        return G.edges[n, neighbor]['radius_mean_mm']
-
-    return max(endpoints, key=edge_radius)
-
-
-def subtree_lung_overlap(di: nx.DiGraph, u, v, lung_right: np.ndarray,
-                         lung_left: np.ndarray) -> tuple[int, int, float]:
-    """Aggregate right/left lung-mask overlap (voxel counts) and mean voxel-x
-    over edge (u, v) PLUS its entire descendant subtree."""
-    right_total = left_total = 0
-    xs = []
-    stack = [(u, v)]
-    while stack:
-        a, b = stack.pop()
-        pv = di.edges[a, b]['path_voxels']
-        right_total += int(lung_right[tuple(pv.T)].sum())
-        left_total += int(lung_left[tuple(pv.T)].sum())
-        xs.append(pv[:, 0])
-        for child in di.successors(b):
-            stack.append((b, child))
-    return right_total, left_total, (float(np.concatenate(xs).mean()) if xs else float("nan"))
-
-
-def side_of_subtree(di: nx.DiGraph, u, v, lung_right: np.ndarray, lung_left: np.ndarray,
-                    image_mid_x: float) -> str:
-    """Side of edge (u, v), decided by AGGREGATE lung-mask overlap over that
-    edge PLUS its entire descendant subtree (not just its own short proximal
-    segment -- the RPA runs posterior to the ascending aorta before curving
-    right, so a single edge right after the split can be ambiguous)."""
-    right_total, left_total, mean_x = subtree_lung_overlap(di, u, v, lung_right, lung_left)
-    if right_total == 0 and left_total == 0:
-        # voxel-x fallback, only meaningful for a mask whose first axis runs
-        # right-to-left; lung-mask overlap above is orientation-independent.
-        mean_x = image_mid_x if np.isnan(mean_x) else mean_x
-        return "right" if mean_x < image_mid_x else "left"
-    return "right" if right_total >= left_total else "left"
-
-
-# A subtree whose minority lung holds at least this share of its lung-mask
-# overlap still feeds BOTH lungs, i.e. it is the trunk continuing past a
-# spurious skeleton spur, not the right or left pulmonary artery yet.
-BILATERAL_SUBTREE_MIN_FRACTION = 0.15
-
-# PE-RADS v2026 (Koweek et al.) / RSNA-PE "central PE": the right and left
-# pulmonary arteries end at the takeoff of the upper-lobe artery; the
-# continuation beyond it (interlobar artery / basal trunk) is already lobar
-# (class 3). A child subtree counts as the upper-lobe branch when at least
-# this share of its centerline lies in the (dilated) upper lobe and it is at
-# least UPPER_LOBE_BRANCH_MIN_MM long (excludes skeleton spurs).
-UPPER_LOBE_BRANCH_MIN_FRACTION = 0.5
-UPPER_LOBE_BRANCH_MIN_MM = 20.0
-UPPER_LOBE = {"right": "lung_upper_lobe_right", "left": "lung_upper_lobe_left"}
-
-
-def subtree_length_mm(di: nx.DiGraph, u, v) -> float:
-    total, stack = 0.0, [(u, v)]
-    while stack:
-        a, b = stack.pop()
-        total += di.edges[a, b]['length_mm']
-        stack.extend((b, c) for c in di.successors(b))
-    return total
-
-
-def lobe_overlap_of_subtree(di: nx.DiGraph, u, v, lobe_masks: dict[str, np.ndarray],
-                            lobe_names: list[str]) -> dict[str, float]:
-    """Per-lobe overlap fraction aggregated over edge (u, v) plus its entire
-    descendant subtree -- catches a "sole continuation" segment that sits at
-    ~0% overlap for several generations (still in the interlobar fissure)
-    even while everything downstream of it is clearly inside one lobe."""
-    counts = {lobe: 0 for lobe in lobe_names}
-    total = 0
-    stack = [(u, v)]
-    while stack:
-        a, b = stack.pop()
-        pv = di.edges[a, b]['path_voxels']
-        total += len(pv)
-        for lobe in lobe_names:
-            counts[lobe] += int(lobe_masks[lobe][tuple(pv.T)].sum())
-        for child in di.successors(b):
-            stack.append((b, child))
-    return {lobe: (c / total if total else 0.0) for lobe, c in counts.items()}
-
-
-# --------------------------------------------------------------------------
-# PERADS.net F: named-structure classification (trunk -> RPA/LPA ->
-# lobar/segmental/subsegmental per lobe). Unchanged from this session's
-# final, validated F.
-# --------------------------------------------------------------------------
-
-def classify_named_structures(G: nx.Graph, root, lung_right: np.ndarray, lung_left: np.ndarray,
-                              lobe_masks: dict[str, np.ndarray], image_mid_x: float) -> dict:
-    di = nx.bfs_tree(G, root)
-    for u, v in di.edges():
-        di.edges[u, v].update(G.edges[u, v])
-        if di.edges[u, v]['node_src'] != u:
-            di.edges[u, v]['path_voxels'] = di.edges[u, v]['path_voxels'][::-1].copy()
-
-    root_children = list(di.successors(root))
-    if len(root_children) != 1:
-        raise ValueError(f"Root node {root} does not have exactly one child edge (has {len(root_children)})")
-    root_child = root_children[0]
-
-    edge_id_of = {edge: i for i, edge in enumerate(nx.bfs_edges(di, root))}
-    incoming_edge_id: dict = {}
-    node_generation = {root: 0, root_child: 1}
-    records: dict[int, dict] = {}
-
-    trunk_edge_id = edge_id_of[(root, root_child)]
-    incoming_edge_id[root_child] = trunk_edge_id
-    trunk_path_voxels = di.edges[root, root_child]['path_voxels']
-    records[trunk_edge_id] = {
-        "edge_id": trunk_edge_id, "nodo_padre": -1, "generazione": 0,
-        "structure_name": "main_trunk",
-        "lunghezza_mm": di.edges[root, root_child]['length_mm'],
-        "raggio_medio_mm": di.edges[root, root_child]['radius_mean_mm'],
-        "raggio_min_mm": di.edges[root, root_child]['radius_min_mm'],
-        "raggio_max_mm": di.edges[root, root_child]['radius_max_mm'],
-        "numero_punti": di.edges[root, root_child]['num_points'],
-        "path_voxels": trunk_path_voxels,
-    }
-    # Side (R/L) locks once past the first real bifurcation and never
-    # changes again. Lobe assignment never locks: every edge is
-    # reclassified fresh from its own local evidence (own overlap vs
-    # siblings' calibers), so a branch mistaken for one lobe near a
-    # boundary can correct once its own descendants show clearer overlap.
-    # Depth within a lobe resets to 0 on fresh entry: 0="<lobe>_artery",
-    # 1="<lobe>_segmental", >=2="<lobe>_subsegmental".
-    node_state = {root_child: {"side": None, "lobe": None, "depth_in_lobe": -1}}
-    CONTINUATION_RATIO = 0.75
-    HIGH_CONFIDENCE = 0.50
-
-    takeoff_cache: dict = {}
-
-    def pa_ends_at(u, side) -> bool:
-        """True when node u is the upper-lobe takeoff: one child subtree is
-        upper-lobe territory and another (the interlobar continuation) is
-        not, both longer than a skeleton spur."""
-        if u not in takeoff_cache:
-            lobe_names = LOBES_RIGHT if side == "right" else LOBES_LEFT
-            ul, other = False, False
-            for c in di.successors(u):
-                if subtree_length_mm(di, u, c) < UPPER_LOBE_BRANCH_MIN_MM:
-                    continue
-                frac = lobe_overlap_of_subtree(di, u, c, lobe_masks, lobe_names)[UPPER_LOBE[side]]
-                if frac >= UPPER_LOBE_BRANCH_MIN_FRACTION:
-                    ul = True
-                else:
-                    other = True
-            takeoff_cache[u] = ul and other
-        return takeoff_cache[u]
-
-    for u, v in nx.bfs_edges(di, root_child):
-        path_voxels = di.edges[u, v]['path_voxels']
-        parent = node_state[u]
-        side = parent["side"]
-        pa_open = False
-        handled = True
-
-        if side is None:
-            r_tot, l_tot, _ = subtree_lung_overlap(di, u, v, lung_right, lung_left)
-            if r_tot + l_tot and min(r_tot, l_tot) / (r_tot + l_tot) >= BILATERAL_SUBTREE_MIN_FRACTION:
-                # Still feeds both lungs: the trunk continues past a skeleton
-                # spur. Locking a side here would push the whole contralateral
-                # lung into "RPA"/"LPA" (class 4) with no lobar labels.
-                name = "main_trunk"
-                lobe, depth_in_lobe = None, -1
-            else:
-                side = side_of_subtree(di, u, v, lung_right, lung_left, image_mid_x)
-                name = "RPA" if side == "right" else "LPA"
-                lobe, depth_in_lobe = None, -1
-                pa_open = True
-        elif parent.get("pa_open") and not pa_ends_at(u, side):
-            # Still proximal to the upper-lobe takeoff: the main continuation
-            # stays RPA/LPA; a side twig with no lobar territory of its own
-            # (mediastinal / skeleton spur) is labeled with it.
-            siblings = list(di.successors(u))
-            cont = max(siblings, key=lambda c: di.edges[u, c]['radius_mean_mm'])
-            ov = lobe_overlap_of_subtree(di, u, v, lobe_masks, LOBES_RIGHT if side == "right" else LOBES_LEFT)
-            if v == cont or max(ov.values()) < HIGH_CONFIDENCE:
-                name = "RPA" if side == "right" else "LPA"
-                lobe, depth_in_lobe = None, -1
-                pa_open = v == cont
-            else:
-                handled = False
-        else:
-            handled = False
-        if not handled:
-            lobe_names = LOBES_RIGHT if side == "right" else LOBES_LEFT
-            total = len(path_voxels)
-            overlaps = {ln: float(lobe_masks[ln][tuple(path_voxels.T)].sum()) / total if total else 0.0
-                       for ln in lobe_names}
-            best_lobe_mask = max(overlaps, key=overlaps.get)
-            best_frac = overlaps[best_lobe_mask]
-
-            is_sole_continuation = False
-            if di.out_degree(u) >= 2:
-                siblings = list(di.successors(u))
-                radii = {c: di.edges[u, c]['radius_mean_mm'] for c in siblings}
-                max_radius = max(radii.values())
-                others_max = max((r for c, r in radii.items() if c != v), default=0.0)
-                is_sole_continuation = (radii[v] == max_radius) and (others_max < CONTINUATION_RATIO * max_radius)
-
-            if (best_frac >= HIGH_CONFIDENCE or not is_sole_continuation) and best_frac > 0:
-                lobe = LOBE_TO_SHORT[best_lobe_mask]
-                depth_in_lobe = 0 if lobe != parent["lobe"] else parent["depth_in_lobe"] + 1
-                suffix = "artery" if depth_in_lobe == 0 else ("segmental" if depth_in_lobe == 1 else "subsegmental")
-                name = f"{lobe}_{suffix}"
-            else:
-                subtree_overlaps = lobe_overlap_of_subtree(di, u, v, lobe_masks, lobe_names)
-                subtree_best = max(subtree_overlaps, key=subtree_overlaps.get)
-                if subtree_overlaps[subtree_best] >= HIGH_CONFIDENCE:
-                    lobe = LOBE_TO_SHORT[subtree_best]
-                    depth_in_lobe = 0 if lobe != parent["lobe"] else parent["depth_in_lobe"] + 1
-                    suffix = "artery" if depth_in_lobe == 0 else ("segmental" if depth_in_lobe == 1 else "subsegmental")
-                    name = f"{lobe}_{suffix}"
-                elif parent["lobe"] is not None:
-                    # No lobar evidence of its own, but its parent is already
-                    # inside a lobe: stay in that lobe one generation deeper
-                    # rather than reverting to a main pulmonary artery label.
-                    lobe, depth_in_lobe = parent["lobe"], parent["depth_in_lobe"] + 1
-                    suffix = "segmental" if depth_in_lobe == 1 else "subsegmental"
-                    name = f"{lobe}_{suffix}"
-                else:
-                    # Past the upper-lobe takeoff with no lobar evidence yet:
-                    # interlobar artery / basal trunk, PE-RADS class 3.
-                    name = "interlobar"
-                    lobe, depth_in_lobe = None, -1
-
-        node_state[v] = {"side": side, "lobe": lobe, "depth_in_lobe": depth_in_lobe, "pa_open": pa_open}
-
-        this_edge_id = edge_id_of[(u, v)]
-        incoming_edge_id[v] = this_edge_id
-        node_generation[v] = node_generation[u] + 1
-
-        records[this_edge_id] = {
-            "edge_id": this_edge_id,
-            "nodo_padre": incoming_edge_id[u],
-            "generazione": node_generation[u],
-            "structure_name": name,
-            "lunghezza_mm": di.edges[u, v]['length_mm'],
-            "raggio_medio_mm": di.edges[u, v]['radius_mean_mm'],
-            "raggio_min_mm": di.edges[u, v]['radius_min_mm'],
-            "raggio_max_mm": di.edges[u, v]['radius_max_mm'],
-            "numero_punti": di.edges[u, v]['num_points'],
-            "path_voxels": path_voxels,
-        }
-
-    return records
-
-
-def create_labelmap(arteries: np.ndarray, records: dict) -> np.ndarray:
-    """Nearest-edge-voxel assignment via a single pooled cKDTree."""
-    labelmap = np.zeros(arteries.shape, dtype=np.uint8)
-    arterial_voxels = np.argwhere(arteries > 0)
-    if len(arterial_voxels) == 0:
-        return labelmap
-
-    all_points, all_codes = [], []
-    for r in records.values():
-        all_points.append(r["path_voxels"])
-        code = STRUCTURE_CODES[r["structure_name"]]
-        all_codes.append(np.full(len(r["path_voxels"]), code, dtype=np.uint8))
-    pooled_points = np.concatenate(all_points, axis=0)
-    pooled_codes = np.concatenate(all_codes, axis=0)
-
-    tree = cKDTree(pooled_points)
-    _, nearest_idx = tree.query(arterial_voxels)
-    labelmap[tuple(arterial_voxels.T)] = pooled_codes[nearest_idx]
-    return labelmap
+def build_labelmap(arteries_path: Path, prediction: Path, lobe_files: list[Path], crop: tuple[slice, ...]):
+    """Labelmap on the full-resolution arteries grid. Works on the nnU-Net crop,
+    in canonical orientation, then writes the result back."""
+    arteries, affine, _ = load_binary_mask(arteries_path)
+    embolus = align_embolus_to_arteries(prediction, arteries.shape, affine)
+    lobes = np.zeros(arteries.shape, np.uint8)
+    for path in lobe_files:
+        lobes[load_binary_mask(path)[0]] = 1 + LOBE_SHORT_NAMES.index(LOBE_TO_SHORT[path.name.removesuffix(".nii.gz")])
+    start = np.eye(4); start[:3, 3] = [part.start for part in crop]
+    canon = [nib.as_closest_canonical(nib.Nifti1Image(x[crop].astype(np.uint8), affine @ start)) for x in (arteries, embolus, lobes)]
+    a, e, l = (np.asanyarray(x.dataobj) for x in canon)
+    lab, branches, counts = label_volume(a > 0, e > 0, canon[0].header.get_zooms()[:3], l, STRUCTURE_CODES)
+    back = nib.orientations.ornt_transform(nib.orientations.axcodes2ornt("RAS"), nib.io_orientation(affine))
+    full = np.zeros(arteries.shape, np.uint8); full[crop] = nib.orientations.apply_orientation(lab, back)
+    return full, embolus, affine, branches, counts
 
 
 def compute_perads_grade(embolus: np.ndarray, perads_labelmap: np.ndarray,
@@ -681,35 +346,11 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
         run([nnunet, "-i", str(images), "-o", str(inference), "-m", str(model),
              "-f", *[str(f) for f in folds], "-device", device, "-npp", "1", "-nps", "1"])
 
-    # Step 4 -- load full-res arteries + lobe masks (all natively co-registered
-    # with the raw CT already, no resampling), align the small embolus
-    # prediction back into that same full-res grid.
-    arteries_raw, affine, spacing = load_binary_mask(ts_lung / "lung_arteries.nii.gz")
-    arteries = largest_connected_component(arteries_raw)
-    image_mid_x = arteries.shape[0] / 2.0
-
-    lobe_masks = {}
-    for name in lobe_names:
-        mask, _, _ = load_binary_mask(ts_lobes / f"{name}.nii.gz")
-        lobe_masks[name] = binary_dilation(mask, iterations=LOBE_DILATION_ITERATIONS)
-    lung_right = np.zeros(arteries.shape, dtype=bool)
-    for name in LOBES_RIGHT: lung_right |= lobe_masks[name]
-    lung_left = np.zeros(arteries.shape, dtype=bool)
-    for name in LOBES_LEFT: lung_left |= lobe_masks[name]
-
-    # Step 5 -- PERADS.net F classification + grade.
-    G = build_branch_tree(arteries, spacing)
-    root = find_root_node(G)
-    records = classify_named_structures(G, root, lung_right, lung_left, lobe_masks, image_mid_x)
-    labelmap = create_labelmap(arteries, records)
-
-    embolus = align_embolus_to_arteries(prediction, arteries.shape, affine)
-    voxel_volume_mm3 = float(np.prod(spacing))
+    # Steps 4 and 5 -- anatomical artery levels, named labelmap, grade.
+    labelmap, embolus, affine, num_branches, structure_counts = build_labelmap(
+        ts_lung / "lung_arteries.nii.gz", prediction, lobe_files, slices)
+    voxel_volume_mm3 = float(abs(np.linalg.det(affine[:3, :3])))
     grade_info = compute_grade_with_named_site(labelmap, embolus, voxel_volume_mm3)
-
-    structure_counts: dict[str, int] = {}
-    for r in records.values():
-        structure_counts[r["structure_name"]] = structure_counts.get(r["structure_name"], 0) + 1
 
     # Step 6 -- RV/LV v3, on the full-res CT + full-res heart chamber masks
     # (its native expected input -- unchanged from run_perads_case.py).
@@ -729,7 +370,8 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
     duration_sec = round(time.time() - t0, 1)
     result = {
         "case_id": case_id,
-        "num_branches": G.number_of_edges(),
+        "pipeline_version": PIPELINE_VERSION,
+        "num_branches": num_branches,
         "structure_branch_counts": structure_counts,
         **grade_info,
         "rv_lv_ratio": rvlv["ratio_four_chamber"],
@@ -752,6 +394,7 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
         "lv_diameter_mm": result["lv_diameter_mm"],
         "num_branches": result["num_branches"],
         "duration_sec": duration_sec,
+        "pipeline_version": PIPELINE_VERSION,
     }
     print(f"✓ {case_id}: grade={result['perads_grade']} ({result['anatomic_level']}) "
           f"site={csv_row['most_proximal_structures']} rv_lv={csv_row['rv_lv_ratio']} "
@@ -761,7 +404,7 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
 
 CSV_FIELDNAMES = ["case_id", "perads_grade", "anatomic_level", "most_proximal_structures",
                   "embolic_voxels", "bcv_mm3", "classification_reason",
-                  "rv_lv_ratio", "rv_diameter_mm", "lv_diameter_mm", "num_branches", "duration_sec"]
+                  "rv_lv_ratio", "rv_diameter_mm", "lv_diameter_mm", "num_branches", "duration_sec", "pipeline_version"]
 
 
 def main() -> None:
