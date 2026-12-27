@@ -1,0 +1,12 @@
+{
+ "version": "1.0.0",
+ "coef": [
+  0.3502939310489378,
+  0.098484732551267,
+  -0.28793779867881203,
+  0.5324030070578065
+ ],
+ "intercept": -0.6139557417514794,
+ "exam_threshold": 0.541,
+ "threshold_source": "development exams, out of fold, 90% specificity averaged over RSNA and institutional data"
+}

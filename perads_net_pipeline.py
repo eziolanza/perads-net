@@ -6,7 +6,7 @@ ratio out, in one process, one CSV row.
 
 Steps: TotalSegmentator (lung_vessels, heartchambers_highres, total -rs
 5-lobes) on the raw CT -> crop once for nnU-Net -> nnU-Net 5-fold embolus
-segmentation (70mm3 minimum volume) -> anatomical artery-level
+segmentation -> verifier (exam score 0-1, verified emboli) -> anatomical artery-level
 PE-RADS classification (main pulmonary trunk / right or left PA / lobar /
 segmental / subsegmental, per lung lobe) -> four-chamber RV/LV ratio ->
 result.json + structure_labelmap.nii.gz + one CSV row.
@@ -39,26 +39,21 @@ import numpy as np
 from scipy.ndimage import binary_dilation
 
 from artery_levels import label_volume
+from verifier import CONFIG as VERIFIER, verify
 from rvlv_v3_four_chamber import calculate as calculate_rvlv
 
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
 
-PIPELINE_VERSION = "0.4.0"
+PIPELINE_VERSION = "1.0.0"
 DEFAULT_MODEL = Path(os.environ.get(
     "PERADS_NET_MODEL",
     "models/Dataset547_PEArteryPriorCrop/nnUNetTrainer__nnUNetPlans__3d_fullres",
 ))
 
-# Raised from 30 to 70 mm3 on 03/09/2026: after the hard-mask removal, 30mm3
-# let too many spurious extra-arterial predictions on RSNA-negative exams
-# cross threshold (Atlas-scale false positives 9.1%->15.4%); 70mm3 recovers
-# most of that specificity at negligible cost to Dataset120 reader agreement
-# (61.3%/91.6% unchanged, only 1/119 case affected). See KNOWN_LIMITATIONS.md #6.
-MIN_EMBOLUS_VOLUME_MM3 = 70.0
 OVERLAP = 0.01
-# 2026-09-12: a small speck (just above MIN_EMBOLUS_VOLUME_MM3) that happens
+# 2026-09-12: a small speck (just above 70 mm3) that happens
 # to sit in the main/right/left pulmonary artery was being labeled grade 4
 # ("massive/central PE" by definition) purely by location, not volume --
 # 51/99 false positives in the embolia2011 validation were grade-4 specks
@@ -69,7 +64,7 @@ OVERLAP = 0.01
 MIN_CLASS4_VOLUME_MM3 = 150.0
 PE_CLASS_NAMES = {4: "main_right_left", 3: "lobar", 2: "segmental", 1: "subsegmental"}
 # 2026-09-15: cases where total predicted embolus volume clears
-# MIN_EMBOLUS_VOLUME_MM3 but none of that volume overlaps any named
+# the minimum but none of that volume overlaps any named
 # arterial structure in the PE-RADS labelmap (fractions all 0 for classes
 # 4/3/2/1) were silently defaulting to grade 0 -- i.e. treated as clean
 # negatives -- even though there is a substantial, real prediction mass
@@ -175,7 +170,8 @@ def crop_slices(mask_paths: list[Path], shape: tuple[int, int, int]) -> tuple[sl
 # Named-artery labelmap (anatomical levels, artery_levels.py) and grade
 # --------------------------------------------------------------------------
 
-def build_labelmap(arteries_path: Path, prediction: Path, lobe_files: list[Path], crop: tuple[slice, ...]):
+def build_labelmap(arteries_path: Path, prediction: Path, lobe_files: list[Path], crop: tuple[slice, ...],
+                    verified: np.ndarray):
     """Labelmap on the full-resolution arteries grid. Works on the nnU-Net crop,
     in canonical orientation, then writes the result back."""
     arteries, affine, _ = load_binary_mask(arteries_path)
@@ -189,14 +185,16 @@ def build_labelmap(arteries_path: Path, prediction: Path, lobe_files: list[Path]
     lab, branches, counts = label_volume(a > 0, e > 0, canon[0].header.get_zooms()[:3], l, STRUCTURE_CODES)
     back = nib.orientations.ornt_transform(nib.orientations.axcodes2ornt("RAS"), nib.io_orientation(affine))
     full = np.zeros(arteries.shape, np.uint8); full[crop] = nib.orientations.apply_orientation(lab, back)
-    return full, embolus, affine, branches, counts
+    keep = np.zeros(arteries.shape, bool); keep[crop] = nib.orientations.apply_orientation(verified.astype(np.uint8), back) > 0
+    return full, embolus & keep, affine, branches, counts
 
 
 def compute_perads_grade(embolus: np.ndarray, perads_labelmap: np.ndarray,
                          voxel_volume_mm3: float) -> dict:
+    # v1.0.0: `embolus` holds verified emboli only, so there is no minimum volume any more.
     """Grade = most central PE-RADS class (4=main/right/left ... 1=subsegmental)
     holding at least OVERLAP fraction of the embolus, once total volume
-    clears MIN_EMBOLUS_VOLUME_MM3. Uses the raw nnU-Net prediction directly
+    is above zero. Uses the verified nnU-Net prediction directly
     (no arterial hard-mask): anatomic siting still comes only from overlap
     with `perads_labelmap`, which itself is nonzero only inside the artery
     tree, so non-arterial prediction voxels never count toward a class --
@@ -207,8 +205,8 @@ def compute_perads_grade(embolus: np.ndarray, perads_labelmap: np.ndarray,
     fractions = {c: (int((embolus & (perads_labelmap == c)).sum()) / total if total else 0.0)
                  for c in (4, 3, 2, 1)}
 
-    if bcv_mm3 < MIN_EMBOLUS_VOLUME_MM3:
-        grade, reason = 0, "below_minimum_embolus_volume"
+    if not total:
+        grade, reason = 0, "no_verified_embolus"
     else:
         grade = next((c for c in (4, 3, 2, 1) if fractions[c] >= OVERLAP), 0)
         if grade == 0:
@@ -228,9 +226,8 @@ def compute_perads_grade(embolus: np.ndarray, perads_labelmap: np.ndarray,
             embolus_remaining = embolus & ~class4_mask
             total_r = int(embolus_remaining.sum())
             bcv_r = total_r * voxel_volume_mm3
-            if bcv_r < MIN_EMBOLUS_VOLUME_MM3:
-                grade, reason = 0, "class4_component_below_minimum_remainder_below_threshold"
-                fractions = {c: 0.0 for c in (4, 3, 2, 1)}
+            if not total_r:
+                reason, total_r, bcv_r = "verified_small_central_embolus", total, bcv_mm3
             else:
                 fractions_r = {c: (int((embolus_remaining & (perads_labelmap == c)).sum()) / total_r if total_r else 0.0)
                                for c in (3, 2, 1)}
@@ -250,7 +247,6 @@ def compute_perads_grade(embolus: np.ndarray, perads_labelmap: np.ndarray,
         'embolic_voxels': total,
         'bcv_mm3': round(bcv_mm3, 3),
         'voxel_volume_mm3': round(voxel_volume_mm3, 6),
-        'minimum_embolus_volume_mm3': MIN_EMBOLUS_VOLUME_MM3,
         'minimum_embolus_overlap_fraction': OVERLAP,
         'minimum_class4_volume_mm3': MIN_CLASS4_VOLUME_MM3,
         'class_fractions': {str(c): round(f, 5) for c, f in fractions.items()},
@@ -346,9 +342,12 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
         run([nnunet, "-i", str(images), "-o", str(inference), "-m", str(model),
              "-f", *[str(f) for f in folds], "-device", device, "-npp", "1", "-nps", "1"])
 
+    # Step 3b -- every candidate embolus is judged by the verifier; exam score 0-1.
+    pe_score, pe_positive, candidates, verified = verify(output_dir, case_id, device)
+
     # Steps 4 and 5 -- anatomical artery levels, named labelmap, grade.
     labelmap, embolus, affine, num_branches, structure_counts = build_labelmap(
-        ts_lung / "lung_arteries.nii.gz", prediction, lobe_files, slices)
+        ts_lung / "lung_arteries.nii.gz", prediction, lobe_files, slices, verified)
     voxel_volume_mm3 = float(abs(np.linalg.det(affine[:3, :3])))
     grade_info = compute_grade_with_named_site(labelmap, embolus, voxel_volume_mm3)
 
@@ -371,6 +370,10 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
     result = {
         "case_id": case_id,
         "pipeline_version": PIPELINE_VERSION,
+        "pe_score": round(pe_score, 4),
+        "pe_positive": pe_positive,
+        "pe_score_threshold": VERIFIER["exam_threshold"],
+        "candidates": candidates,
         "num_branches": num_branches,
         "structure_branch_counts": structure_counts,
         **grade_info,
@@ -383,6 +386,8 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
 
     csv_row = {
         "case_id": case_id,
+        "pe_score": result["pe_score"],
+        "pe_positive": pe_positive,
         "perads_grade": result["perads_grade"],
         "anatomic_level": result["anatomic_level"],
         "most_proximal_structures": "+".join(result["most_proximal_structures"]),
@@ -402,7 +407,7 @@ def process_case(ct_path: Path, output_dir: Path, case_id: str, *, model: Path =
     return csv_row
 
 
-CSV_FIELDNAMES = ["case_id", "perads_grade", "anatomic_level", "most_proximal_structures",
+CSV_FIELDNAMES = ["case_id", "pe_score", "pe_positive", "perads_grade", "anatomic_level", "most_proximal_structures",
                   "embolic_voxels", "bcv_mm3", "classification_reason",
                   "rv_lv_ratio", "rv_diameter_mm", "lv_diameter_mm", "num_branches", "duration_sec", "pipeline_version"]
 

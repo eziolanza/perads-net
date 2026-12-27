@@ -4,6 +4,8 @@ models/**/*.pth
 models/**/dataset.json
 models/**/plans.json
 releases/
+verifier/*.pt
+verifier/*.pkl
 tests/
 
 # Exploratory research history (A-F method comparison, batch/preview

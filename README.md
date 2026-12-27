@@ -11,7 +11,8 @@ CSV row per case.
 
 **Versions.** The version used in the accompanying publication is
 [`v0.3.0`](https://github.com/eziolanza/perads-net/tree/v0.3.0). The current
-version is `v0.4.0`, which changes how arterial levels are assigned; see
+version is `v1.0.0`, which adds a verifier of candidate emboli and an
+examination score, on top of the arterial levels introduced in v0.4.0; see
 [CHANGELOG.md](CHANGELOG.md). To reproduce the publication, run
 `git checkout v0.3.0`.
 
@@ -30,17 +31,22 @@ version is `v0.4.0`, which changes how arterial levels are assigned; see
 4. **Align** the small embolus prediction back into the full-resolution
    arteries grid (pure-translation offset recovered from the NIfTI
    affines).
-5. **Named-artery classification** (`artery_levels.py`, new in v0.4.0): a
+5. **Verifier** (`verifier.py`, new in v1.0.0): every candidate embolus is
+   judged by a frozen ensemble. It gives an examination score (`pe_score`,
+   0-1; positive from 0.541) and keeps only the verified emboli for grading.
+   The score is not a calibrated probability.
+6. **Named-artery classification** (`artery_levels.py`, since v0.4.0): a
    centreline tree over all arterial components, then anatomical rules: main
    arteries end at the first upper-lobe branch (PE-RADS v2026), interlobar and
    lobar arteries, segmental arteries up to their first true division,
-   subsegmental beyond. Grading is unchanged from v0.3.0: 70 mm³ minimum
-   embolus volume, 150 mm³ floor for grade 4, most proximal class holding ≥1%
+   subsegmental beyond. Grading uses verified emboli only, with no minimum
+   volume; 150 mm³ floor for grade 4 (not applied when the only verified
+   emboli are central), most proximal class holding ≥1%
    of the embolus volume. No TotalSegmentator license is needed up to here.
-6. **RV/LV ratio** (optional, skipped with `--skip-rvlv`), four-chamber
+7. **RV/LV ratio** (optional, skipped with `--skip-rvlv`), four-chamber
    method, on the full-resolution CT and heart-chamber masks.
-7. Per case: `result.json`, `structure_labelmap.nii.gz`, and one row
-   appended to a CSV (`case_id, perads_grade, anatomic_level,
+8. Per case: `result.json`, `structure_labelmap.nii.gz`, and one row
+   appended to a CSV (`case_id, pe_score, pe_positive, perads_grade, anatomic_level,
    most_proximal_structures, embolic_voxels, bcv_mm3,
    classification_reason, rv_lv_ratio, rv_diameter_mm, lv_diameter_mm,
    num_branches, duration_sec,
@@ -59,14 +65,17 @@ An NVIDIA GPU with CUDA is required, together with `TotalSegmentator` and
 `nnUNetv2_predict_from_modelfolder` available on the system.
 
 Download the trained model bundle from this repository's GitHub Releases
-page (v0.4.0 uses the same model as v0.3.0):
+page (v1.0.0 uses the same segmentation model as v0.3.0), and the verifier
+weights, to be extracted in the repository root:
 
 ```bash
 wget https://github.com/eziolanza/perads-net/releases/download/v0.3.0/PERADS.net-model-v0.3.0.tar.zst
 tar --use-compress-program=unzstd -xf PERADS.net-model-v0.3.0.tar.zst
+wget https://github.com/eziolanza/perads-net/releases/download/v1.0.0/PERADS.net-verifier-v1.0.0.tar.gz
+tar -xzf PERADS.net-verifier-v1.0.0.tar.gz
 ```
 
-This extracts an `nnUNetTrainer__nnUNetPlans__3d_fullres/` folder
+The first archive extracts an `nnUNetTrainer__nnUNetPlans__3d_fullres/` folder
 (`dataset.json`, `plans.json`, `fold_0` .. `fold_4`). Point the pipeline
 at it with `--model /path/to/that/folder` or:
 
@@ -135,7 +144,8 @@ resumes the missing steps.
 ## Disclaimer
 
 This is a research pipeline. It has not been validated for clinical use
-and requires expert visual review of every case. Do not use it to guide
+and requires expert visual review of every case. Small emboli are often
+missed: a negative result does not exclude pulmonary embolism. Do not use it to guide
 patient management.
 
 ## License
