@@ -9,12 +9,14 @@ trunk / right or left PA / lobar / segmental / subsegmental, per lung
 lobe); computes the RV/LV ratio with a four-chamber method; and writes one
 CSV row per case.
 
-**Versions.** The version used in the accompanying publication is
-[`v0.3.0`](https://github.com/eziolanza/perads-net/tree/v0.3.0). The current
-version is `v1.0.0`, which adds a verifier of candidate emboli and an
-examination score, on top of the arterial levels introduced in v0.4.0; see
-[CHANGELOG.md](CHANGELOG.md). To reproduce the publication, run
-`git checkout v0.3.0`.
+**Versions.** The paper on the initial evaluation of the pipeline used
+[`v0.3.0`](https://github.com/eziolanza/perads-net/tree/v0.3.0). The later
+study on clinical outcomes used
+[`v1.0.0`](https://github.com/eziolanza/perads-net/tree/v1.0.0), the current
+version, which adds a verifier of candidate emboli and an examination score,
+on top of the arterial levels introduced in v0.4.0; see
+[CHANGELOG.md](CHANGELOG.md). To reproduce a paper, check out its version,
+for example `git checkout v0.3.0`.
 
 ## Method summary
 
